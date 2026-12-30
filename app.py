@@ -4711,13 +4711,25 @@ def api_recent_sales():
         recent = sales[:30]  # Show 30 to ensure customer orders visible
     
     # Also include cached local sales (for instant display + offline)
+    # FIX (Dec 30): cached_sales has no "id" column, so "ORDER BY id" raised
+    # "no such column: id" on every call and this block never ran. SQLite
+    # gives every normal table an implicit rowid, so we use that as the id
+    # (works on existing omega_local.db files, no migration needed).
     try:
+        # created_at values already shown from Firebase, so a sale that was
+        # saved online (and also cached locally) is not listed twice.
+        seen_created = {s.get("created_at") for s in recent if s.get("created_at")}
         conn = sqlite3.connect(LOCAL_DB)
         conn.row_factory = sqlite3.Row
         c = conn.cursor()
-        c.execute("SELECT * FROM cached_sales ORDER BY id DESC LIMIT 20")
+        c.execute("SELECT rowid AS id, * FROM cached_sales ORDER BY rowid DESC LIMIT 20")
         for r in c.fetchall():
             # Avoid duplicates if already in recent (check by created_at)
+            if r["created_at"] and r["created_at"] in seen_created:
+                continue
+            # Recent Sales = TODAY only, same rule as the Firebase rows above
+            if (r["sales_date"] or "")[:10] != today_str:
+                continue
             recent.append({
                 "id": f"offline-{r['id']}",
                 "sales_date": r["sales_date"],
@@ -5052,7 +5064,7 @@ def api_delete_sale(sale_id):
             oid = int(str(sale_id).replace("offline-",""))
             conn = sqlite3.connect(LOCAL_DB)
             c = conn.cursor()
-            c.execute("DELETE FROM cached_sales WHERE id=?", (oid,))
+            c.execute("DELETE FROM cached_sales WHERE rowid=?", (oid,))
             conn.commit()
             conn.close()
             return jsonify({"ok": True})
@@ -5091,7 +5103,7 @@ def api_get_sale(sale_id):
             oid = int(str(sale_id).replace("offline-", ""))
             conn = sqlite3.connect(LOCAL_DB)
             c = conn.cursor()
-            c.execute("SELECT id, sales_date, reseller_name, quantity, kg_size, total_sales, mode, payment, created_at FROM cached_sales WHERE id=?", (oid,))
+            c.execute("SELECT rowid, sales_date, reseller_name, quantity, kg_size, total_sales, mode, payment, created_at FROM cached_sales WHERE rowid=?", (oid,))
             row = c.fetchone()
             conn.close()
             if not row:
@@ -5184,7 +5196,7 @@ def api_update_sale(sale_id):
             oid = int(str(sale_id).replace("offline-", ""))
             conn = sqlite3.connect(LOCAL_DB)
             c = conn.cursor()
-            c.execute("UPDATE cached_sales SET reseller_name=?, quantity=?, kg_size=?, total_sales=?, mode=?, payment=? WHERE id=?",
+            c.execute("UPDATE cached_sales SET reseller_name=?, quantity=?, kg_size=?, total_sales=?, mode=?, payment=? WHERE rowid=?",
                       (reseller_name, qty, kg_size, total, mode, payment, oid))
             conn.commit()
             conn.close()
