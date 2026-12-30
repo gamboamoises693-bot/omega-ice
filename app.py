@@ -10,6 +10,23 @@ Firebase: https://moises-92842-default-rtdb.asia-southeast1.firebasedatabase.app
 
 import os, sqlite3, json, requests, time, base64, threading, smtplib, socket, secrets
 from datetime import datetime, timedelta
+import traceback, hashlib
+# Imported ONCE here, at module load, on purpose (Dec 30 fix). ROOT CAUSE
+# of the "WORKER TIMEOUT ... Perhaps out of memory?" right after every
+# deploy/restart: manila_now() used to do "import pytz" lazily. The
+# points-program scheduler thread (started at the bottom of this file)
+# calls manila_now() the instant the worker boots, so its first-ever
+# "import pytz" raced the first web request's "import pytz". The request
+# thread got stuck waiting on Python's import lock for pytz, hit
+# gunicorn's 30s timeout, and the worker was killed (it was not really
+# out of memory). Loading pytz here, in the main thread before any
+# background thread starts, removes that race completely.
+try:
+    import pytz
+    MANILA_TZ = pytz.timezone("Asia/Manila")
+except Exception:  # keep the old "fall back to server time" behavior
+    pytz = None
+    MANILA_TZ = None
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.base import MIMEBase
@@ -2648,11 +2665,9 @@ def manila_now():
     fallback above): try pytz first, and if it's ever unavailable,
     fall back to naive server time rather than crashing.
     """
-    try:
-        import pytz
-        return datetime.now(pytz.timezone('Asia/Manila'))
-    except Exception:
-        return datetime.now()
+    if MANILA_TZ is not None:
+        return datetime.now(MANILA_TZ)
+    return datetime.now()
 
 def is_ber_months_season():
     """
