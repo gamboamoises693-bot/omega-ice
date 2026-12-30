@@ -97,6 +97,25 @@ BACKUP_EMAIL_TO = os.environ.get("BACKUP_EMAIL_TO", "") or SMTP_EMAIL
 BACKUP_HOUR_MANILA = int(os.environ.get("BACKUP_HOUR_MANILA", "23") or "23")
 BACKUP_ENABLED = bool(SMTP_EMAIL and SMTP_APP_PASSWORD)
 
+# --- New-order alert email (ISESMO's request, Dec 29: "gusto kong
+# malaman kapag may nag-order") ---
+# Before this, the only new-order alerts were (1) the alarm on /orders,
+# which only rings while that page is open on a device, and (2) Web Push
+# to cashier devices, which only works if the VAPID keys are set AND that
+# device turned notifications on. Neither reaches ISESMO when he is away
+# from the cashier app. This reuses the SAME Gmail SMTP login as the
+# points backup above (SMTP_EMAIL / SMTP_APP_PASSWORD), so no new
+# password is needed. Optional env vars:
+#   ORDER_ALERT_EMAIL_TO  - where alerts go (comma-separated allowed).
+#                           Defaults to BACKUP_EMAIL_TO, then SMTP_EMAIL.
+#   ORDER_ALERT_ENABLED   - set to "0" to turn alerts off without a redeploy
+#                           of code (just an env change). Default "1" (on).
+ORDER_ALERT_EMAIL_TO = os.environ.get("ORDER_ALERT_EMAIL_TO", "") or BACKUP_EMAIL_TO
+ORDER_ALERT_ENABLED = bool(
+    SMTP_EMAIL and SMTP_APP_PASSWORD and ORDER_ALERT_EMAIL_TO
+    and os.environ.get("ORDER_ALERT_ENABLED", "1").strip() != "0"
+)
+
 # --- Receipt / Resibo generation (boss's request, Oct 10: "gusto ko mag
 # generate ng Resibo kada order ng customer") ---
 # EDIT THESE with your actual business details - this prints directly on
@@ -2730,6 +2749,86 @@ def send_points_backup_email(trigger="scheduled"):
     except Exception as e:
         print(f"send_points_backup_email error: {e}")
         return False, f"Backup email failed to send: {e}"
+
+def _one_line(value, limit=120):
+    """Collapse any text to a single safe line for an email Subject.
+    Store names / notes come from customers, so CR/LF must never reach a
+    mail header (header injection) and very long values get trimmed."""
+    text = " ".join(str(value or "").split())
+    return text[:limit]
+
+def send_new_order_alert_email(order, order_id=None, base_url="", kind="order"):
+    """Emails ISESMO the moment a customer order (or reward redemption)
+    is saved. Returns (ok: bool, message: str) and NEVER raises - the
+    order is already saved in Firebase by the time this runs, so a mail
+    problem must only be logged, never undo or block the order."""
+    if not ORDER_ALERT_ENABLED:
+        return False, "Order alert email is off (needs SMTP_EMAIL / SMTP_APP_PASSWORD, and ORDER_ALERT_ENABLED not set to 0)"
+    try:
+        order = order or {}
+        store = _one_line(order.get("reseller_name") or "Customer", 60)
+        qty = order.get("quantity", "")
+        kg_size = order.get("kg_size", "")
+        total = order.get("total_sales", 0) or 0
+        try:
+            total_txt = f"P{float(total):,.2f}"
+        except (TypeError, ValueError):
+            total_txt = str(total)
+        label = "Reward Redemption" if kind == "reward" else "New Order"
+        subject = _one_line(f"[Omega Ice] {label}: {store} - {qty} x {kg_size} ({order.get('mode','')})", 150)
+
+        orders_link = (base_url.rstrip("/") + "/orders") if base_url else "/orders"
+        lines = [
+            f"{label} received on Omega Ice.",
+            "",
+            f"Store: {_one_line(order.get('reseller_name'), 80) or '-'}",
+            f"Order: {qty} x {kg_size}",
+            f"Total: {total_txt}",
+            f"Mode: {order.get('mode') or '-'}",
+            f"Payment: {order.get('payment') or '-'}",
+            f"Order date: {order.get('sales_date') or '-'}",
+            f"Placed at (Manila): {order.get('created_at') or '-'}",
+            f"Placed by: {order.get('staff_name') or '-'}",
+        ]
+        if kind == "reward" and order.get("reward_label"):
+            lines.append(f"Reward: {order.get('reward_label')}")
+        if order.get("notes") and kind != "reward":
+            lines.append(f"Notes: {order.get('notes')}")
+        if order_id:
+            lines.append(f"Order ID: {order_id}")
+        lines += ["", f"Open Live Orders to accept it: {orders_link}"]
+
+        recipients = [a.strip() for a in ORDER_ALERT_EMAIL_TO.split(",") if a.strip()]
+        msg = MIMEText("\n".join(lines), "plain", "utf-8")
+        msg["From"] = SMTP_EMAIL
+        msg["To"] = ", ".join(recipients)
+        msg["Subject"] = subject
+
+        with _ForceIPv4():
+            with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as server:
+                server.starttls()
+                server.login(SMTP_EMAIL, SMTP_APP_PASSWORD)
+                server.send_message(msg, to_addrs=recipients)
+        return True, f"Order alert sent to {', '.join(recipients)}"
+    except Exception as e:
+        print(f"send_new_order_alert_email error (non-fatal, order is already saved): {e}")
+        return False, f"Order alert email failed: {e}"
+
+def notify_new_order_async(order, order_id=None, base_url="", kind="order"):
+    """Fire-and-forget wrapper: sends the alert on a background thread so
+    the customer's "Place Order" tap returns right away instead of
+    waiting up to 20s on Gmail. Wrapped so even a thread-start failure
+    can never surface to the order route."""
+    if not ORDER_ALERT_ENABLED:
+        return
+    try:
+        threading.Thread(
+            target=send_new_order_alert_email,
+            args=(dict(order or {}), order_id, base_url, kind),
+            daemon=True,
+        ).start()
+    except Exception as e:
+        print(f"notify_new_order_async: could not start alert thread (non-fatal): {e}")
 
 def _points_backup_scheduler_loop():
     """Runs forever in a background daemon thread, firing
@@ -10188,6 +10287,13 @@ def api_customer_place_order(reseller_id):
             )
         except Exception as e:
             print(f"push (new order) failed: {e}")
+        # NEW-ORDER EMAIL to ISESMO (Dec 29). Only when Firebase actually
+        # saved the order (new_order_id set) - fb_post() returns None on
+        # failure, and an alert for an order that doesn't exist would be
+        # worse than no alert. request.host_url is read HERE because the
+        # background thread has no request context.
+        if new_order_id:
+            notify_new_order_async(sale, new_order_id, request.host_url, kind="order")
         # Auto-clear any active route-delivery banner - this customer just
         # did exactly what the alert was nudging them to do (order na
         # para maisabay), so the banner no longer needs to keep showing.
@@ -10355,7 +10461,11 @@ def api_customer_redeem(reseller_id):
             "reward_label": reward.get("label", ""),
             "notes": f"🎁 REWARD REDEMPTION - {reward.get('label','')}",
         }
-        fb_post("daily_sales", order)
+        reward_order_result = fb_post("daily_sales", order)
+        # Reward redemptions also land in Live Orders as "New Order", so
+        # ISESMO gets the same email for them (Dec 29).
+        if (reward_order_result or {}).get("name"):
+            notify_new_order_async(order, reward_order_result.get("name"), request.host_url, kind="reward")
         new_balance = award_loyalty_points(reseller_id, -required, f"Redeemed: {reward.get('label','')}")
         # Stamp the cooldown clock ONLY on a successful redemption - not
         # on a blocked attempt - so the next redeem is locked out for a
@@ -19075,6 +19185,39 @@ def api_admin_save_loyalty_settings():
         return jsonify(result)
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
+
+@app.route("/api/admin/order_alert/status", methods=["GET"])
+@login_required
+@isesmo_only
+def api_admin_order_alert_status():
+    """Shows whether new-order alert emails are on and where they go."""
+    return jsonify({
+        "ok": True,
+        "enabled": ORDER_ALERT_ENABLED,
+        "send_to": ORDER_ALERT_EMAIL_TO if ORDER_ALERT_ENABLED else None,
+    })
+
+@app.route("/api/admin/order_alert/test", methods=["GET", "POST"])
+@login_required
+@isesmo_only
+def api_admin_order_alert_test():
+    """Sends ONE sample alert email right now (synchronously, so the
+    result shows on screen) without creating any order. Open it in the
+    browser while logged in as ISESMO to check the setup after deploy."""
+    sample = {
+        "reseller_name": "TEST STORE (sample only, not a real order)",
+        "quantity": 2,
+        "kg_size": "25Kg",
+        "total_sales": 500,
+        "mode": "DELIVER",
+        "payment": "Cash",
+        "sales_date": manila_now().strftime("%Y-%m-%d"),
+        "created_at": manila_now().strftime("%Y-%m-%d %H:%M:%S"),
+        "staff_name": "Test",
+        "notes": "This is a test alert.",
+    }
+    ok, message = send_new_order_alert_email(sample, None, request.host_url, kind="order")
+    return jsonify({"ok": ok, "message": message}), (200 if ok else 500)
 
 @app.route("/api/admin/backup_points/status", methods=["GET"])
 @login_required
