@@ -95,7 +95,33 @@ SMTP_APP_PASSWORD = os.environ.get("SMTP_APP_PASSWORD", "")
 # (simplest - one less env var to set) unless a different inbox is wanted.
 BACKUP_EMAIL_TO = os.environ.get("BACKUP_EMAIL_TO", "") or SMTP_EMAIL
 BACKUP_HOUR_MANILA = int(os.environ.get("BACKUP_HOUR_MANILA", "23") or "23")
-BACKUP_ENABLED = bool(SMTP_EMAIL and SMTP_APP_PASSWORD)
+
+# --- Email relay over HTTPS (Dec 30) ---
+# ROOT CAUSE of "timed out" on every backup / order-alert email from
+# Render: this service runs on Render's FREE plan, and since Sept 26, 2025
+# Render blocks ALL outbound SMTP ports (25, 465, 587) on free web
+# services. smtp.gmail.com:587 can never be reached from here, so the
+# connection just hangs until the 20s timeout. Not a password problem.
+# Fix: send through a small Google Apps Script web app that ISESMO owns
+# (it sends from his own Gmail with MailApp), reached over normal HTTPS
+# (port 443, not blocked). The script checks a shared secret and only
+# mails the script owner's own address, so the URL alone is useless to
+# anyone else. Env vars (both required to switch it on):
+#   EMAIL_RELAY_URL    - the Apps Script web app URL (ends in /exec)
+#   EMAIL_RELAY_SECRET - the same secret typed into the script
+# While either is unset, emails keep using Gmail SMTP exactly as before
+# (that still works when the app runs on a PC / paid plan).
+EMAIL_RELAY_URL = os.environ.get("EMAIL_RELAY_URL", "").strip()
+EMAIL_RELAY_SECRET = os.environ.get("EMAIL_RELAY_SECRET", "").strip()
+# Only accept a real Apps Script URL, so a typo can never send the secret
+# and the points data to some other host.
+EMAIL_RELAY_ENABLED = bool(
+    EMAIL_RELAY_SECRET
+    and EMAIL_RELAY_URL.startswith("https://script.google.com/macros/s/")
+)
+SMTP_ENABLED = bool(SMTP_EMAIL and SMTP_APP_PASSWORD)
+EMAIL_ENABLED = EMAIL_RELAY_ENABLED or SMTP_ENABLED
+BACKUP_ENABLED = bool(EMAIL_ENABLED and BACKUP_EMAIL_TO)
 
 # --- New-order alert email (ISESMO's request, Dec 29: "gusto kong
 # malaman kapag may nag-order") ---
@@ -112,7 +138,7 @@ BACKUP_ENABLED = bool(SMTP_EMAIL and SMTP_APP_PASSWORD)
 #                           of code (just an env change). Default "1" (on).
 ORDER_ALERT_EMAIL_TO = os.environ.get("ORDER_ALERT_EMAIL_TO", "") or BACKUP_EMAIL_TO
 ORDER_ALERT_ENABLED = bool(
-    SMTP_EMAIL and SMTP_APP_PASSWORD and ORDER_ALERT_EMAIL_TO
+    EMAIL_ENABLED and ORDER_ALERT_EMAIL_TO
     and os.environ.get("ORDER_ALERT_ENABLED", "1").strip() != "0"
 )
 
@@ -2680,6 +2706,94 @@ class _ForceIPv4:
         _smtp_ipv4_lock.release()
         return False
 
+def _email_route():
+    """Which route emails take right now: 'relay' (HTTPS Apps Script),
+    'smtp' (Gmail SMTP) or None (not configured)."""
+    if EMAIL_RELAY_ENABLED:
+        return "relay"
+    if SMTP_ENABLED:
+        return "smtp"
+    return None
+
+def _send_email_via_relay(recipients, subject, body, attachment=None):
+    """POSTs the email to the Apps Script relay over HTTPS. Raises
+    RuntimeError with a readable reason on any failure. Apps Script
+    answers a POST with a 302 to a googleusercontent.com URL that holds
+    the result, so redirects must be followed (requests does that by
+    default and switches to GET, which is what Google expects)."""
+    payload = {
+        "secret": EMAIL_RELAY_SECRET,
+        "to": list(recipients),
+        "subject": subject,
+        "body": body,
+    }
+    if attachment:
+        filename, content_bytes, mime_type = attachment
+        payload["attachment"] = {
+            "filename": filename,
+            "mime_type": mime_type or "application/octet-stream",
+            "content_b64": base64.b64encode(content_bytes).decode("ascii"),
+        }
+    try:
+        resp = requests.post(
+            EMAIL_RELAY_URL,
+            data=json.dumps(payload),
+            headers={"Content-Type": "text/plain;charset=utf-8"},
+            timeout=30,
+        )
+    except requests.RequestException as e:
+        raise RuntimeError(f"email relay unreachable: {e.__class__.__name__}")
+    try:
+        result = resp.json()
+    except ValueError:
+        # HTML instead of JSON almost always means the web app isn't
+        # deployed with access "Anyone", or the URL isn't the /exec one.
+        raise RuntimeError(
+            f"email relay gave a non-JSON reply (HTTP {resp.status_code}); "
+            "check the Apps Script deployment: Execute as Me, access Anyone, URL ending in /exec"
+        )
+    if not result.get("ok"):
+        raise RuntimeError(f"email relay refused: {result.get('message') or 'unknown error'}")
+    return result
+
+def _send_email_via_smtp(recipients, subject, body, attachment=None):
+    """Original Gmail SMTP route (works off Render's free plan)."""
+    if attachment:
+        msg = MIMEMultipart()
+        msg.attach(MIMEText(body, "plain", "utf-8"))
+        filename, content_bytes, _mime = attachment
+        part = MIMEBase("application", "octet-stream")
+        part.set_payload(content_bytes)
+        encoders.encode_base64(part)
+        part.add_header("Content-Disposition", f'attachment; filename="{filename}"')
+        msg.attach(part)
+    else:
+        msg = MIMEText(body, "plain", "utf-8")
+    msg["From"] = SMTP_EMAIL
+    msg["To"] = ", ".join(recipients)
+    msg["Subject"] = subject
+    with _ForceIPv4():
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as server:
+            server.starttls()
+            server.login(SMTP_EMAIL, SMTP_APP_PASSWORD)
+            server.send_message(msg, to_addrs=list(recipients))
+
+def _deliver_email(recipients, subject, body, attachment=None):
+    """Sends one plain-text email by whichever route is configured.
+    attachment = (filename, bytes, mime_type) or None. Raises on failure
+    so callers keep their own try/except + (ok, message) result."""
+    recipients = [a.strip() for a in recipients if a and a.strip()]
+    if not recipients:
+        raise RuntimeError("no recipient address configured")
+    route = _email_route()
+    if route == "relay":
+        _send_email_via_relay(recipients, subject, body, attachment)
+    elif route == "smtp":
+        _send_email_via_smtp(recipients, subject, body, attachment)
+    else:
+        raise RuntimeError("email is not configured (set EMAIL_RELAY_URL + EMAIL_RELAY_SECRET, or SMTP_EMAIL + SMTP_APP_PASSWORD)")
+    return route
+
 def build_points_backup_data():
     """Snapshot of everything needed to fully restore the loyalty points
     program if Firebase data is ever lost or corrupted: every reseller's
@@ -2709,7 +2823,7 @@ def send_points_backup_email(trigger="scheduled"):
     clean result either way. No-op (returns False) if SMTP_EMAIL /
     SMTP_APP_PASSWORD aren't configured - see BACKUP_ENABLED above."""
     if not BACKUP_ENABLED:
-        return False, "Email backup is not configured yet (SMTP_EMAIL / SMTP_APP_PASSWORD missing in Render Environment)"
+        return False, "Email backup is not configured yet (set EMAIL_RELAY_URL + EMAIL_RELAY_SECRET, or SMTP_EMAIL + SMTP_APP_PASSWORD, in Render Environment)"
     try:
         payload = build_points_backup_data()
         reseller_count = len(payload["loyalty_points"])
@@ -2717,10 +2831,7 @@ def send_points_backup_email(trigger="scheduled"):
         json_bytes = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
         filename = f"omega_points_backup_{manila_now().strftime('%Y-%m-%d_%H%M')}.json"
 
-        msg = MIMEMultipart()
-        msg["From"] = SMTP_EMAIL
-        msg["To"] = BACKUP_EMAIL_TO
-        msg["Subject"] = f"[Omega Ice] Points Backup - {manila_now().strftime('%Y-%m-%d %H:%M')} ({trigger})"
+        subject = f"[Omega Ice] Points Backup - {manila_now().strftime('%Y-%m-%d %H:%M')} ({trigger})"
         body = (
             "Automatic backup of the loyalty points program (Omega Ice).\n\n"
             f"Number of resellers with points: {reseller_count}\n"
@@ -2730,19 +2841,10 @@ def send_points_backup_email(trigger="scheduled"):
             "section, upload this attached .json file, then click "
             "'Restore Now'. Keep/save this email as a backup copy."
         )
-        msg.attach(MIMEText(body, "plain"))
-
-        part = MIMEBase("application", "octet-stream")
-        part.set_payload(json_bytes)
-        encoders.encode_base64(part)
-        part.add_header("Content-Disposition", f'attachment; filename="{filename}"')
-        msg.attach(part)
-
-        with _ForceIPv4():
-            with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as server:
-                server.starttls()
-                server.login(SMTP_EMAIL, SMTP_APP_PASSWORD)
-                server.send_message(msg)
+        _deliver_email(
+            BACKUP_EMAIL_TO.split(","), subject, body,
+            attachment=(filename, json_bytes, "application/json"),
+        )
 
         fb_put("loyalty_settings/last_backup_at", manila_now().strftime("%Y-%m-%d %H:%M:%S"))
         return True, f"Backup email sent ({reseller_count} reseller(s), {total_points:,} points)"
@@ -2763,7 +2865,7 @@ def send_new_order_alert_email(order, order_id=None, base_url="", kind="order"):
     order is already saved in Firebase by the time this runs, so a mail
     problem must only be logged, never undo or block the order."""
     if not ORDER_ALERT_ENABLED:
-        return False, "Order alert email is off (needs SMTP_EMAIL / SMTP_APP_PASSWORD, and ORDER_ALERT_ENABLED not set to 0)"
+        return False, "Order alert email is off (needs EMAIL_RELAY_URL + EMAIL_RELAY_SECRET or SMTP_EMAIL + SMTP_APP_PASSWORD, and ORDER_ALERT_ENABLED not set to 0)"
     try:
         order = order or {}
         store = _one_line(order.get("reseller_name") or "Customer", 60)
@@ -2799,17 +2901,8 @@ def send_new_order_alert_email(order, order_id=None, base_url="", kind="order"):
         lines += ["", f"Open Live Orders to accept it: {orders_link}"]
 
         recipients = [a.strip() for a in ORDER_ALERT_EMAIL_TO.split(",") if a.strip()]
-        msg = MIMEText("\n".join(lines), "plain", "utf-8")
-        msg["From"] = SMTP_EMAIL
-        msg["To"] = ", ".join(recipients)
-        msg["Subject"] = subject
-
-        with _ForceIPv4():
-            with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as server:
-                server.starttls()
-                server.login(SMTP_EMAIL, SMTP_APP_PASSWORD)
-                server.send_message(msg, to_addrs=recipients)
-        return True, f"Order alert sent to {', '.join(recipients)}"
+        route = _deliver_email(recipients, subject, "\n".join(lines))
+        return True, f"Order alert sent to {', '.join(recipients)} (via {route})"
     except Exception as e:
         print(f"send_new_order_alert_email error (non-fatal, order is already saved): {e}")
         return False, f"Order alert email failed: {e}"
@@ -19195,6 +19288,7 @@ def api_admin_order_alert_status():
         "ok": True,
         "enabled": ORDER_ALERT_ENABLED,
         "send_to": ORDER_ALERT_EMAIL_TO if ORDER_ALERT_ENABLED else None,
+        "route": _email_route(),
     })
 
 @app.route("/api/admin/order_alert/test", methods=["GET", "POST"])
@@ -19228,6 +19322,7 @@ def api_admin_backup_points_status():
             "ok": True,
             "enabled": BACKUP_ENABLED,
             "send_to": BACKUP_EMAIL_TO if BACKUP_ENABLED else None,
+            "route": _email_route(),
             "backup_hour_manila": BACKUP_HOUR_MANILA,
             "last_backup_at": fb_get("loyalty_settings/last_backup_at"),
         })
